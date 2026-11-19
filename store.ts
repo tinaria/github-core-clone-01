@@ -328,6 +328,7 @@ export class RepoState {
   buildTree(files: Map<string, Buffer>): string {
     const build = (prefix: string): string => {
       const entries: { mode: string; name: string; sha: string }[] = [];
+      const dirs = new Set<string>();
       for (const [path, content] of files) {
         if (!path.startsWith(prefix)) continue;
         const rest = path.slice(prefix.length);
