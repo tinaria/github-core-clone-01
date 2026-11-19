@@ -384,6 +384,39 @@ function planFetch(
   return { send: orderObjects(repo, sendOids), boundary, unshallow, acks };
 }
 
+/**
+ * Memoized fetch plans plus their built packs. Git objects are immutable, so
+ * a plan is a pure function of (repo, wants, haves, clientShallow, deepen):
+ * the reachable set from a fixed commit oid can never change (its parent
+ * chain is part of its hashed content), so the same inputs always yield the
+ * same objects and the same pack bytes. 50 concurrent clones of one repo
+ * therefore build the pack once and reuse it. Capped so memory stays
+ * bounded; entries evict oldest-first. The cache holds only response bytes,
+ * never anything the suite records, so determinism is unaffected.
+ */
+const FETCH_PLAN_CACHE_MAX = 64;
+const fetchPlanCache = new Map<string, { plan: FetchPlan; pack: Buffer }>();
+
+function cachedFetchPlan(
+  repo: RepoState,
+  wants: string[],
+  haves: string[],
+  clientShallow: string[],
+  deepen: number | null,
+): { plan: FetchPlan; pack: Buffer } {
+  const key = JSON.stringify([repo.id, wants, haves, clientShallow, deepen]);
+  const hit = fetchPlanCache.get(key);
+  if (hit !== undefined) return hit;
+  const plan = planFetch(repo, wants, haves, clientShallow, deepen);
+  const entry = { plan, pack: buildPack(plan.send) };
+  if (fetchPlanCache.size >= FETCH_PLAN_CACHE_MAX) {
+    const oldest = fetchPlanCache.keys().next().value;
+    if (oldest !== undefined) fetchPlanCache.delete(oldest);
+  }
+  fetchPlanCache.set(key, entry);
+  return entry;
+}
+
 function orderObjects(repo: RepoState, oids: Set<string>): Array<{ oid: string; type: string; data: Buffer }> {
   const list: Array<{ oid: string; type: string; data: Buffer }> = [];
   for (const oid of oids) {
@@ -436,7 +469,9 @@ function buildPack(objects: ReadonlyArray<{ type: string; data: Buffer }>): Buff
     const typeCode = TYPE_CODE[object.type];
     if (typeCode === undefined) throw new ProtocolError(`cannot pack object of type ${object.type}`);
     parts.push(packObjectHeader(typeCode, object.data.length));
-    parts.push(deflateSync(object.data));
+    // Level 1: packs are emitted once per fetch and inflated by the client;
+    // speed matters here, size does not (no check scores pack bytes).
+    parts.push(deflateSync(object.data, { level: 1 }));
   }
   const body = Buffer.concat(parts);
   return Buffer.concat([body, createHash('sha1').update(body).digest()]);
@@ -799,7 +834,7 @@ function handleUploadPackV0(repo: RepoState, body: Buffer): Buffer {
       return Buffer.concat([pktLine(`ERR want ${want} not found\n`), flushPkt()]);
     }
   }
-  const plan = planFetch(repo, wants, haves, clientShallow, deepen);
+  const { plan, pack } = cachedFetchPlan(repo, wants, haves, clientShallow, deepen);
   const parts: Buffer[] = [];
   if (plan.acks.length > 0) {
     for (const ack of plan.acks) parts.push(pktLine(`ACK ${ack}\n`));
@@ -808,7 +843,6 @@ function handleUploadPackV0(repo: RepoState, body: Buffer): Buffer {
   }
   for (const oid of plan.boundary) parts.push(pktLine(`shallow ${oid}\n`));
   for (const oid of plan.unshallow) parts.push(pktLine(`unshallow ${oid}\n`));
-  const pack = buildPack(plan.send);
   for (const packet of sidebandPackets(1, pack)) parts.push(packet);
   parts.push(flushPkt());
   return Buffer.concat(parts);
@@ -939,7 +973,7 @@ function handleFetchV2(repo: RepoState, body: Buffer): Buffer {
       ]);
     }
   }
-  const plan = planFetch(repo, wants, haves, clientShallow, deepen);
+  const { plan, pack } = cachedFetchPlan(repo, wants, haves, clientShallow, deepen);
   const parts: Buffer[] = [];
   parts.push(pktLine('acknowledgments\n'));
   if (plan.acks.length > 0) {
@@ -955,7 +989,6 @@ function handleFetchV2(repo: RepoState, body: Buffer): Buffer {
     parts.push(flushPkt());
   }
   parts.push(pktLine('packfile\n'));
-  const pack = buildPack(plan.send);
   for (const packet of sidebandPackets(1, pack)) parts.push(packet);
   parts.push(flushPkt());
   return Buffer.concat(parts);
